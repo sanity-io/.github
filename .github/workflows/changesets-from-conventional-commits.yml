@@ -23,8 +23,126 @@ jobs:
         with:
           client-id: ${{ vars.ECOSPARK_CLIENT_ID }}
           private-key: ${{ secrets.ECOSPARK_APP_PRIVATE_KEY }}
-      - uses: mscharley/dependency-changesets-action@874dac2372a085cb94f750e8bdf5b1173a838a75 # v1.2.5
+      - uses: actions/checkout@v7
         with:
-          token: ${{ steps.app-token.outputs.token }}
-          use-conventional-commits: true
-          sign-commits: true
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.changeset/config.json
+            /pnpm-workspace.yaml
+            package.json
+      - run: npm install --no-save --prefix "$RUNNER_TEMP/deps" yaml@2
+      - uses: actions/github-script@v9
+        env:
+          YAML_MODULE: ${{ runner.temp }}/deps/node_modules/yaml
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const fs = require('node:fs')
+            const path = require('node:path')
+            const YAML = require(process.env.YAML_MODULE)
+
+            const pr = context.payload.pull_request
+            const {owner, repo} = context.repo
+            if (pr.state !== 'open') return core.info(`Pull request is ${pr.state}`)
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {owner, repo, pull_number: pr.number})
+            if (commits.length !== 1) return core.info('Only pull requests with a single commit get a changeset')
+
+            const changesetPath = `.changeset/dependencies-GH-${pr.number}.md`
+            const files = await github.paginate(github.rest.pulls.listFiles, {owner, repo, pull_number: pr.number})
+            if (files.some((f) => f.filename === changesetPath)) return core.info(`${changesetPath} already exists`)
+
+            const message = commits[0].commit.message
+            const [header, ...body] = message.split('\n')
+            const match = header.match(/^(\w+)(?:\([^)\s]+\))?(!?):/)
+            const bump = !match
+              ? 'none'
+              : match[2] === '!' || /^BREAKING[- ]CHANGE:/m.test(body.join('\n'))
+                ? 'major'
+                : ({feat: 'minor', fix: 'patch'})[match[1]] ?? 'none'
+            if (bump === 'none') return core.info(`No release needed for: ${header}`)
+
+            const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'))
+            const catalogsOf = (workspace) => ({
+              ...workspace?.catalogs,
+              ...(workspace?.catalog && {default: workspace.catalog}),
+            })
+
+            const workspace = fs.existsSync('pnpm-workspace.yaml')
+              ? YAML.parse(fs.readFileSync('pnpm-workspace.yaml', 'utf8'))
+              : null
+            const rootPackage = readJson('package.json')
+            const globs = workspace?.packages ?? rootPackage.workspaces?.packages ?? rootPackage.workspaces
+            const excluded = (globs ?? []).filter((g) => g.startsWith('!')).map((g) => g.slice(1))
+            const manifests = globs
+              ? fs
+                  .globSync(globs.filter((g) => !g.startsWith('!')).map((g) => path.posix.join(g, 'package.json')))
+                  .filter((file) => !file.split('/').includes('node_modules'))
+                  .filter((file) => !excluded.some((g) => path.matchesGlob(path.dirname(file), g)))
+              : ['package.json']
+
+            const changedCatalogEntries = new Set()
+            if (files.some((f) => f.filename === 'pnpm-workspace.yaml')) {
+              const {data: compare} = await github.rest.repos.compareCommitsWithBasehead({
+                owner,
+                repo,
+                basehead: `${pr.base.sha}...${pr.head.sha}`,
+                per_page: 1,
+              })
+              const base = await github.rest.repos
+                .getContent({
+                  owner,
+                  repo,
+                  path: 'pnpm-workspace.yaml',
+                  ref: compare.merge_base_commit.sha,
+                  mediaType: {format: 'raw'},
+                })
+                .then(({data}) => YAML.parse(data), (err) => (err.status === 404 ? null : Promise.reject(err)))
+              const before = catalogsOf(base)
+              for (const [catalog, entries] of Object.entries(catalogsOf(workspace))) {
+                for (const [name, version] of Object.entries(entries ?? {})) {
+                  if (String(before[catalog]?.[name]) !== String(version)) changedCatalogEntries.add(`${catalog}:${name}`)
+                }
+              }
+            }
+
+            const usesChangedCatalog = (pkg) =>
+              ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].some((field) =>
+                Object.entries(pkg[field] ?? {}).some(
+                  ([name, spec]) =>
+                    typeof spec === 'string' &&
+                    spec.startsWith('catalog:') &&
+                    changedCatalogEntries.has(`${spec.slice('catalog:'.length) || 'default'}:${name}`),
+                ),
+              )
+
+            const config = readJson('.changeset/config.json')
+            const skipPrivate =
+              typeof config.privatePackages === 'boolean' ? !config.privatePackages : config.privatePackages?.version === false
+            const changedManifests = new Set(files.filter((f) => f.status !== 'removed').map((f) => f.filename))
+            const packages = manifests
+              .flatMap((file) => {
+                const pkg = readJson(file)
+                if (!pkg.name || pkg.workspaces) return []
+                if (skipPrivate && (pkg.private === true || pkg.private === 'true')) return []
+                if ((config.ignore ?? []).some((pattern) => path.matchesGlob(pkg.name, pattern))) return []
+                return changedManifests.has(file) || usesChangedCatalog(pkg) ? [pkg.name] : []
+              })
+              .sort()
+            if (packages.length === 0) return core.info('No published workspace packages are affected')
+
+            const content = `---\n${packages.map((name) => `"${name}": ${bump}\n`).join('')}---\n\n${message}\n`
+            core.info(`Creating ${changesetPath}:\n${content}`)
+            await github.graphql(
+              `mutation ($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { url } } }`,
+              {
+                input: {
+                  branch: {repositoryNameWithOwner: `${owner}/${repo}`, branchName: pr.head.ref},
+                  message: {headline: 'chore(deps): changeset for dependency update'},
+                  expectedHeadOid: pr.head.sha,
+                  fileChanges: {additions: [{path: changesetPath, contents: Buffer.from(content).toString('base64')}]},
+                },
+              },
+            )
